@@ -223,6 +223,35 @@ def doc_to_md(doc):
     return "".join(out) + "\n"
 
 
+def wants_image(s):
+    """A área de transferência tem uma imagem para colar (print, "copiar imagem" do navegador)?
+    Texto/tabelas do Excel ou Word continuam colando como texto."""
+    if not s.hasImage():
+        return False
+    if not s.hasText():
+        return True
+    html = s.html().lower() if s.hasHtml() else ""
+    return "<img" in html and "<table" not in html
+
+
+def save_image(src, folder):
+    """Guarda a imagem (QImage colada ou caminho de arquivo) na pasta e devolve o caminho."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if isinstance(src, QImage):
+        dest = folder / f"imagem-{datetime.now():%Y%m%d-%H%M%S-%f}.png"
+        src.save(str(dest), "PNG")
+        return dest
+    sp = Path(src)
+    dest = folder / sp.name
+    n = 1
+    while dest.exists() and dest.resolve() != sp.resolve():
+        dest = folder / f"{sp.stem}-{n}{sp.suffix}"
+        n += 1
+    if not dest.exists():
+        shutil.copy2(sp, dest)
+    return dest
+
+
 def load_image(view, rtype, url):
     """Carrega imagem (local, relativa ao arquivo, ou da internet) reduzida à largura da tela."""
     if rtype != QTextDocument.ResourceType.ImageResource.value:
@@ -493,7 +522,7 @@ class ImageEdit(QPlainTextEdit):
                     return
                 self.filesDropped.emit(files)
                 return
-        if s.hasImage() and not s.hasText():
+        if wants_image(s):
             img = s.imageData()
             if isinstance(img, QImage) and not img.isNull():
                 self.imageInserted.emit(img)
@@ -557,7 +586,7 @@ class VisualEdit(QTextEdit):
                 else:
                     self.filesDropped.emit(files)
                 return
-        if s.hasImage() and not s.hasText():
+        if wants_image(s):
             img = s.imageData()
             if isinstance(img, QImage) and not img.isNull():
                 self.imageInserted.emit(img)
@@ -725,7 +754,7 @@ class Doc(QWidget):
         for b in self.md_btns:
             b.setVisible(rich)
         if is_note:
-            self.md_btns[9].setVisible(False)      # nota não guarda imagem
+            pass
         for b in self.csv_btns:
             b.setVisible(csvk and self.table_mode)
         self.tbl_btn.setVisible(csvk)
@@ -827,7 +856,8 @@ class Doc(QWidget):
     def render(self):
         if not self.preview_on:
             return
-        self.preview.base = Path(self.path).parent if self.path else Path.cwd()
+        self.preview.base = (NOTES_FILE.parent if self.note is not None
+                             else Path(self.path).parent if self.path else Path.cwd())
         sb = self.preview.verticalScrollBar()
         v = sb.value()
         self.preview.show_markdown(self.editor.toPlainText())
@@ -999,7 +1029,7 @@ class Doc(QWidget):
 
     # ---------- imagens
     def pick_image(self):
-        if self.kind == "csv" or self.note is not None:
+        if self.kind == "csv":
             return
         self.go_visual()
         files, _ = QFileDialog.getOpenFileNames(
@@ -1008,7 +1038,18 @@ class Doc(QWidget):
             self.add_image(f)
 
     def add_image(self, src):
-        if self.kind == "csv" or self.note is not None:
+        if self.kind == "csv":
+            return
+        if self.note is not None:
+            try:
+                dest = save_image(src, NOTE_IMGS)
+            except OSError as e:
+                QMessageBox.warning(self, APP, f"Não deu para guardar a imagem:\n{e}")
+                return
+            c = self.editor.textCursor()
+            pre = "" if c.positionInBlock() == 0 else "\n"
+            c.insertText(f"{pre}![imagem]({NOTE_IMGS.name}/{quote(dest.name)})\n")
+            self.editor.setFocus()
             return
         if self.kind == "text":
             self.go_visual()      # Notas passa a edição com imagens; o tipo do arquivo não muda
@@ -1446,6 +1487,62 @@ NOTE_COLORS = {
 }
 
 
+NOTE_IMGS = NOTES_FILE.parent / "notas_imagens"
+
+
+class NoteEdit(QPlainTextEdit):
+    """Texto da nota: colar ou arrastar imagem guarda a imagem e escreve ![imagem](...)."""
+
+    def canInsertFromMimeData(self, s):
+        return s.hasImage() or s.hasUrls() or super().canInsertFromMimeData(s)
+
+    def insertFromMimeData(self, s):
+        srcs = []
+        if s.hasUrls():
+            srcs = [u.toLocalFile() for u in s.urls()
+                    if u.isLocalFile() and Path(u.toLocalFile()).suffix.lower() in IMG_EXT]
+        if not srcs and wants_image(s):
+            img = s.imageData()
+            if isinstance(img, QImage) and not img.isNull():
+                srcs = [img]
+        if not srcs:
+            return super().insertFromMimeData(s)
+        c = self.textCursor()
+        for src in srcs:
+            try:
+                dest = save_image(src, NOTE_IMGS)
+            except OSError:
+                continue
+            pre = "" if c.positionInBlock() == 0 else "\n"
+            c.insertText(f"{pre}![imagem]({NOTE_IMGS.name}/{quote(dest.name)})\n")
+        self.setTextCursor(c)
+
+
+class NoteView(QTextBrowser):
+    """Nota formatada: imagens da pasta das notas, do tamanho da nota."""
+
+    def loadResource(self, rtype, url):
+        if rtype == QTextDocument.ResourceType.ImageResource.value:
+            if url.scheme() in ("http", "https"):
+                img = load_image(self, rtype, url)
+            else:
+                raw = url.toLocalFile() or url.path()
+                pth = Path(unquote(raw))
+                if not pth.is_absolute():
+                    pth = NOTES_FILE.parent / pth
+                img = QImage(str(pth))
+                if img.isNull():
+                    img = None
+            if img is not None:
+                w = max(60, self.viewport().width() - 12)
+                if img.width() > w:
+                    img = img.scaledToWidth(w, Qt.SmoothTransformation)
+                return img
+        return super().loadResource(rtype, url)
+
+    base = NOTES_FILE.parent
+
+
 class StickyNote(QWidget):
     """Nota adesiva solta na área de trabalho, como no Windows 7."""
     changed = Signal()
@@ -1511,7 +1608,7 @@ class StickyNote(QWidget):
         self.head = head
         menu.aboutToHide.connect(lambda: QTimer.singleShot(150, lambda: self._hover(self.underMouse())))
 
-        self.edit = QPlainTextEdit()
+        self.edit = NoteEdit()
         self.edit.setFrameShape(QPlainTextEdit.NoFrame)
         self.edit.setFont(QFont("Segoe Print", 11))
         self.edit.setPlainText(data.get("text", ""))
@@ -1524,7 +1621,7 @@ class StickyNote(QWidget):
         self.more.setAlignment(Qt.AlignHCenter | Qt.AlignBottom)
         self.more.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.more.hide()
-        self.view = QTextBrowser()
+        self.view = NoteView()
         self.view.setOpenExternalLinks(True)
         self.view.setFrameShape(QTextBrowser.NoFrame)
         self.view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -1913,7 +2010,7 @@ class NotePreview(QWidget):
         p.setPen(QColor("#2b2b2b"))
         f = QFont("Segoe Print", 9)
         p.setFont(f)
-        txt = n.edit.toPlainText().strip() or "(nota vazia)"
+        txt = re.sub(r"!\[[^\]]*\]\([^)]*\)", "🖼", n.edit.toPlainText()).strip() or "(nota vazia)"
         opt = QTextOption()
         opt.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         p.save()
