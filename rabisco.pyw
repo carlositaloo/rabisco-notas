@@ -2294,9 +2294,7 @@ class Main(QMainWindow):
 
     # ---------- notas adesivas e ícone na bandeja
     def _tray(self):
-        self.tray = None
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            return
+        # ao ligar o PC a bandeja pode ainda não existir: cria o ícone e tenta mostrar até ela aparecer
         self.tray = QSystemTrayIcon(make_icon(), self)
         self.tray.setToolTip(APP)
         menu = QMenu()
@@ -2310,7 +2308,23 @@ class Main(QMainWindow):
         self.act(menu, "Sair", self.quit_all)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda r: self.restore() if r == QSystemTrayIcon.Trigger else None)
-        self.tray.show()
+        self.tray_tries = 0
+        self.tray_timer = QTimer(self)
+        self.tray_timer.setInterval(2000)
+        self.tray_timer.timeout.connect(self._show_tray)
+        self._show_tray()
+
+    def _show_tray(self):
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+            if self.tray.isVisible():
+                self.tray_timer.stop()
+                return
+        self.tray_tries += 1
+        if self.tray_tries > 150:          # desiste depois de ~5 minutos
+            self.tray_timer.stop()
+        elif not self.tray_timer.isActive():
+            self.tray_timer.start()
 
     def text_to_note(self):
         d = self.cur()
@@ -2540,7 +2554,7 @@ class Main(QMainWindow):
                 e.ignore()
                 return
         self.notes.save()
-        if self.quitting or not self.notes.items or self.tray is None:
+        if self.quitting or not self.notes.items or not self.tray.isVisible():
             e.accept()
             QApplication.quit()
             return
@@ -2731,8 +2745,8 @@ def main():
             w.restore()
     server.newConnection.connect(incoming)
     w._server = server
-    if only_notes and w.notes.items and w.tray is not None:
-        w.hide()
+    if only_notes:
+        w.hide()          # ao ligar o PC: só as notas e o ícone perto do relógio
     else:
         w.show()
     sys.exit(app.exec())

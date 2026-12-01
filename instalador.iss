@@ -2,7 +2,7 @@
 ; Gere com:  python gerar_exe.py   (ou: ISCC.exe instalador.iss depois do PyInstaller)
 
 #define AppName "Rabisco Notas"
-#define AppVersion "1.0.1"
+#define AppVersion "1.0.2"
 #define AppExe "RabiscoNotas.exe"
 
 [Setup]
