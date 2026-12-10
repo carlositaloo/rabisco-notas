@@ -41,6 +41,12 @@ Precisa do [Inno Setup 6](https://jrsoftware.org/isinfo.php) para o instalador (
 Saída: `dist\RabiscoNotas\RabiscoNotas.exe` e `instalador\RabiscoNotas-Setup.exe`.
 Gere com memória livre no PC: com a RAM quase cheia o PyInstaller pode criar um .exe quebrado.
 
+## Ícones
+
+`python gerar_icones.py` desenha os ícones em `icons\`: o do programa e um para cada tipo de arquivo
+(`md.ico`, `txt.ico`, `cfg.ico`, `csv.ico`). `icons\previa.png` mostra todos lado a lado.
+O `gerar_exe.py` já roda esse passo.
+
 ## Onde ficam os dados
 
 - Notas adesivas: `%APPDATA%\Rabisco\notas.json`
