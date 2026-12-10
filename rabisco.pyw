@@ -335,26 +335,34 @@ QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 SINGLE = "RabiscoSingleInstance"
 
 
-def make_icon():
-    pm = QPixmap(256, 256)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
+def draw_app_icon(p, s):
+    """Ícone do Rabisco Notas: quadrado azul do GitHub com um rabisco branco."""
     p.setRenderHint(QPainter.Antialiasing)
-    g = QLinearGradient(0, 0, 256, 256)
-    g.setColorAt(0, QColor("#58a6ff"))
-    g.setColorAt(1, QColor("#3fb950"))
-    p.setBrush(g)
+    m = s * 0.06
+    g = QLinearGradient(0, m, 0, s - m)
+    g.setColorAt(0, QColor("#388bfd"))
+    g.setColorAt(1, QColor("#1f6feb"))
     p.setPen(Qt.NoPen)
-    p.drawRoundedRect(16, 16, 224, 224, 56, 56)
-    path = QPainterPath(QPointF(56, 150))
-    path.cubicTo(90, 60, 110, 60, 128, 130)
-    path.cubicTo(146, 200, 166, 200, 200, 100)
-    pen = QPen(QColor("white"), 20, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    p.setPen(pen)
+    p.setBrush(g)
+    p.drawRoundedRect(QRectF(m, m, s - 2 * m, s - 2 * m), s * 0.22, s * 0.22)
+    path = QPainterPath(QPointF(s * 0.25, s * 0.60))
+    path.cubicTo(s * 0.36, s * 0.24, s * 0.45, s * 0.24, s * 0.50, s * 0.50)
+    path.cubicTo(s * 0.55, s * 0.76, s * 0.64, s * 0.76, s * 0.75, s * 0.40)
+    p.setPen(QPen(QColor("white"), max(1.6, s * 0.095), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     p.setBrush(Qt.NoBrush)
     p.drawPath(path)
-    p.end()
-    return QIcon(pm)
+
+
+def make_icon():
+    icon = QIcon()
+    for s in (16, 24, 32, 48, 64, 128, 256):
+        pm = QPixmap(s, s)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        draw_app_icon(p, s)
+        p.end()
+        icon.addPixmap(pm)
+    return icon
 
 
 def col_letters(n):
@@ -2294,9 +2302,7 @@ class Main(QMainWindow):
 
     # ---------- notas adesivas e ícone na bandeja
     def _tray(self):
-        self.tray = None
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            return
+        # ao ligar o PC a bandeja pode ainda não existir: cria o ícone e tenta mostrar até ela aparecer
         self.tray = QSystemTrayIcon(make_icon(), self)
         self.tray.setToolTip(APP)
         menu = QMenu()
@@ -2310,7 +2316,23 @@ class Main(QMainWindow):
         self.act(menu, "Sair", self.quit_all)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda r: self.restore() if r == QSystemTrayIcon.Trigger else None)
-        self.tray.show()
+        self.tray_tries = 0
+        self.tray_timer = QTimer(self)
+        self.tray_timer.setInterval(2000)
+        self.tray_timer.timeout.connect(self._show_tray)
+        self._show_tray()
+
+    def _show_tray(self):
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+            if self.tray.isVisible():
+                self.tray_timer.stop()
+                return
+        self.tray_tries += 1
+        if self.tray_tries > 150:          # desiste depois de ~5 minutos
+            self.tray_timer.stop()
+        elif not self.tray_timer.isActive():
+            self.tray_timer.start()
 
     def text_to_note(self):
         d = self.cur()
@@ -2491,7 +2513,7 @@ class Main(QMainWindow):
     def open_dialog(self):
         fs, _ = QFileDialog.getOpenFileNames(
             self, "Abrir", "",
-            "Suportados (*.txt *.md *.markdown *.csv *.tsv *.log *.json *.ini);;Todos (*.*)")
+            "Suportados (*.txt *.md *.markdown *.csv *.tsv *.cfg *.log *.json *.ini);;Todos (*.*)")
         for f in fs:
             self.open_path(f)
 
@@ -2540,7 +2562,7 @@ class Main(QMainWindow):
                 e.ignore()
                 return
         self.notes.save()
-        if self.quitting or not self.notes.items or self.tray is None:
+        if self.quitting or not self.notes.items or not self.tray.isVisible():
             e.accept()
             QApplication.quit()
             return
@@ -2731,8 +2753,8 @@ def main():
             w.restore()
     server.newConnection.connect(incoming)
     w._server = server
-    if only_notes and w.notes.items and w.tray is not None:
-        w.hide()
+    if only_notes:
+        w.hide()          # ao ligar o PC: só as notas e o ícone perto do relógio
     else:
         w.show()
     sys.exit(app.exec())

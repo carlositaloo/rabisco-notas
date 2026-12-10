@@ -1,13 +1,11 @@
-"""Gera o Rabisco Notas para Windows.
+﻿"""Gera o Rabisco Notas para Windows.
 
-1. Cria o ícone (rabisco.ico) a partir do desenho do próprio app.
+1. Cria os ícones na pasta icons/ (programa + .md, .txt, .cfg, .csv) com gerar_icones.py.
 2. Gera o programa com PyInstaller em formato de pasta: dist/RabiscoNotas/RabiscoNotas.exe
 3. Se o Inno Setup estiver instalado, gera o instalador: instalador/RabiscoNotas-Setup.exe
 
 Uso:  python gerar_exe.py
 """
-import importlib.machinery
-import importlib.util
 import os
 import shutil
 import subprocess
@@ -19,17 +17,10 @@ os.chdir(AQUI)
 
 
 def gerar_icone():
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    src = AQUI / "rabisco.pyw"
-    loader = importlib.machinery.SourceFileLoader("rabisco_app", str(src))
-    spec = importlib.util.spec_from_file_location("rabisco_app", src, loader=loader)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    app = mod.QApplication.instance() or mod.QApplication([])
-    pm = mod.make_icon().pixmap(256, 256)
-    ok = pm.save(str(AQUI / "rabisco.ico"), "ICO")
-    print("ícone:", "ok" if ok else "FALHOU")
-    del app
+    # roda em outro processo: os ícones precisam das fontes do Windows (sem modo offscreen)
+    env = dict(os.environ)
+    env.pop("QT_QPA_PLATFORM", None)
+    subprocess.run([sys.executable, "gerar_icones.py"], check=True, env=env)
 
 
 def gerar_exe():
@@ -42,7 +33,7 @@ def gerar_exe():
             "PySide6.QtPdf", "PySide6.QtBluetooth", "PySide6.QtPositioning", "PySide6.QtSql",
             "PySide6.QtTest", "PySide6.QtDesigner", "PySide6.QtOpenGL", "tkinter", "numpy", "PIL"]
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
-           "--name", "RabiscoNotas", "--icon", "rabisco.ico",
+           "--name", "RabiscoNotas", "--icon", "icons/rabisco.ico",
            "--collect-submodules", "pygments.lexers", "--collect-submodules", "pygments.styles",
            "--collect-submodules", "pygments.formatters"]
     for m in fora:
