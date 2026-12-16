@@ -3,10 +3,12 @@
 Uso: pythonw rabisco.pyw [arquivo ...]
 """
 import csv
+import difflib
 import io
 import json
 import re
 import shutil
+import subprocess
 import sys
 import os
 import threading
@@ -33,6 +35,8 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QHeaderView,
                                QCheckBox, QLineEdit)
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QTextOption
+from PySide6.QtGui import QActionGroup, QBrush, QPalette, QTextBlockFormat
+from PySide6.QtWidgets import QAbstractItemView, QFileSystemModel, QStyleFactory, QTreeView
 
 from pygments import highlight as pyg_highlight
 from pygments.formatters import HtmlFormatter
@@ -324,6 +328,14 @@ QToolButton:checked {{ background: #1f6feb; color: #fff; }}
 QStatusBar {{ background: #010409; color: #8b949e; }}
 QStatusBar QLabel {{ padding: 0 10px; }}
 QSplitter::handle {{ background: #30363d; width: 1px; }}
+#diffhead {{ background: #161b22; color: #8b949e; padding: 6px 10px; border-bottom: 1px solid #30363d; }}
+#folder {{ background: #0d1117; }}
+#fhead {{ background: #161b22; border-bottom: 1px solid #30363d; }}
+#ftitle {{ background: transparent; font-weight: 600; }}
+QTreeView {{ background: #0d1117; border: 0; outline: 0; }}
+QTreeView::item {{ padding: 3px 0; }}
+QTreeView::item:hover {{ background: #161b22; }}
+QTreeView::item:selected {{ background: #1f3a5f; color: #ffffff; }}
 QScrollBar:vertical {{ background: #0d1117; width: 12px; }}
 QScrollBar::handle:vertical {{ background: #484f58; border-radius: 5px; min-height: 30px; }}
 QScrollBar:horizontal {{ background: #0d1117; height: 12px; }}
@@ -335,26 +347,34 @@ QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 SINGLE = "RabiscoSingleInstance"
 
 
-def make_icon():
-    pm = QPixmap(256, 256)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
+def draw_app_icon(p, s):
+    """Ícone do Rabisco Notas: quadrado azul do GitHub com um rabisco branco."""
     p.setRenderHint(QPainter.Antialiasing)
-    g = QLinearGradient(0, 0, 256, 256)
-    g.setColorAt(0, QColor("#58a6ff"))
-    g.setColorAt(1, QColor("#3fb950"))
-    p.setBrush(g)
+    m = s * 0.06
+    g = QLinearGradient(0, m, 0, s - m)
+    g.setColorAt(0, QColor("#388bfd"))
+    g.setColorAt(1, QColor("#1f6feb"))
     p.setPen(Qt.NoPen)
-    p.drawRoundedRect(16, 16, 224, 224, 56, 56)
-    path = QPainterPath(QPointF(56, 150))
-    path.cubicTo(90, 60, 110, 60, 128, 130)
-    path.cubicTo(146, 200, 166, 200, 200, 100)
-    pen = QPen(QColor("white"), 20, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    p.setPen(pen)
+    p.setBrush(g)
+    p.drawRoundedRect(QRectF(m, m, s - 2 * m, s - 2 * m), s * 0.22, s * 0.22)
+    path = QPainterPath(QPointF(s * 0.25, s * 0.60))
+    path.cubicTo(s * 0.36, s * 0.24, s * 0.45, s * 0.24, s * 0.50, s * 0.50)
+    path.cubicTo(s * 0.55, s * 0.76, s * 0.64, s * 0.76, s * 0.75, s * 0.40)
+    p.setPen(QPen(QColor("white"), max(1.6, s * 0.095), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     p.setBrush(Qt.NoBrush)
     p.drawPath(path)
-    p.end()
-    return QIcon(pm)
+
+
+def make_icon():
+    icon = QIcon()
+    for s in (16, 24, 32, 48, 64, 128, 256):
+        pm = QPixmap(s, s)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        draw_app_icon(p, s)
+        p.end()
+        icon.addPixmap(pm)
+    return icon
 
 
 def col_letters(n):
@@ -410,12 +430,42 @@ class GridPicker(QWidget):
                 p.drawRoundedRect(8 + j * self.S + 2, 30 + i * self.S + 2, self.S - 4, self.S - 4, 4, 4)
 
 
+CODE_LEX = {
+    ".cfg": "ini", ".ini": "ini", ".conf": "ini", ".json": "json", ".xml": "xml", ".yaml": "yaml",
+    ".yml": "yaml", ".toml": "toml", ".py": "python", ".js": "javascript", ".css": "css",
+    ".html": "html", ".htm": "html", ".sql": "sql", ".ps1": "powershell", ".bat": "batch",
+    ".cmd": "batch", ".sh": "bash",
+}
+COMMENTS = {
+    ".cfg": ("# ", ""), ".conf": ("# ", ""), ".ini": ("; ", ""), ".json": (None, ""),
+    ".xml": ("<!-- ", " -->"), ".html": ("<!-- ", " -->"), ".htm": ("<!-- ", " -->"),
+    ".css": ("/* ", " */"), ".js": ("// ", ""), ".sql": ("-- ", ""), ".bat": ("REM ", ""),
+    ".cmd": ("REM ", ""),
+}
+
+
+def char_spans(o, n):
+    """Trechos que mudaram dentro de uma linha: (no texto antigo, no texto novo)."""
+    if len(o) + len(n) > 2000:
+        return [], []
+    sm = difflib.SequenceMatcher(None, o, n, autojunk=False)
+    ro, rn = [], []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag in ("replace", "delete"):
+            ro.append((i1, i2))
+        if tag in ("replace", "insert"):
+            rn.append((j1, j2))
+    return ro, rn
+
+
 class MdHighlighter(QSyntaxHighlighter):
     """Cores do GitHub para o Markdown em modo código."""
 
     def __init__(self, doc):
         super().__init__(doc)
         self.enabled = False
+        self.lexer = None
+        self.lexer_name = None
 
         def fmt(color, bold=False, italic=False, under=False, strike=False):
             f = QTextCharFormat()
@@ -465,7 +515,20 @@ class MdHighlighter(QSyntaxHighlighter):
             self.tok_cache[tt] = f
         return f
 
+    def set_mode(self, md, name):
+        """md: cores de Markdown. name: linguagem de código (cfg, json, ...) ou None."""
+        if self.enabled == md and self.lexer_name == name:
+            return
+        self.enabled = md
+        self.lexer_name = name
+        self.lexer = lexer_for(name) if name else None
+        self.rehighlight()
+
     def highlightBlock(self, text):
+        if self.lexer is not None:
+            for idx, tt, val in self.lexer.get_tokens_unprocessed(text):
+                self.setFormat(idx, len(val), self.token_format(tt))
+            return
         if not self.enabled:
             return
         prev = self.previousBlockState()
@@ -502,14 +565,383 @@ class MdHighlighter(QSyntaxHighlighter):
                         self.setFormat(m.start() + a.start(2), a.end(2) - a.start(2), self.f_str)
 
 
+class LineNumbers(QWidget):
+    def __init__(self, ed):
+        super().__init__(ed)
+        self.ed = ed
+
+    def paintEvent(self, e):
+        self.ed.paint_gutter(e)
+
+
 class ImageEdit(QPlainTextEdit):
     imageInserted = Signal(object)  # QImage ou caminho (str)
     filesDropped = Signal(list)
     zoomed = Signal(int)
 
+    PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
+
     def __init__(self):
         super().__init__()
         self.md = False
+        self.comment = ("# ", "")
+        self.autoclose = False
+        self.show_lines = False
+        self.gutter = LineNumbers(self)
+        self.gutter.hide()
+        self.blockCountChanged.connect(lambda *_: self._gutter_width_changed())
+        self.updateRequest.connect(self._gutter_scroll)
+        self.cursorPositionChanged.connect(lambda: self.gutter.update())
+
+    # ---- números de linha
+    def gutter_width(self):
+        if not self.show_lines:
+            return 0
+        digits = max(3, len(str(self.blockCount())))
+        return 16 + self.fontMetrics().horizontalAdvance("9") * digits
+
+    def set_show_lines(self, on):
+        self.show_lines = bool(on)
+        self._gutter_width_changed()
+
+    def _gutter_width_changed(self):
+        w = self.gutter_width()
+        self.setViewportMargins(w, 0, 0, 0)
+        self.gutter.setVisible(w > 0)
+        self._place_gutter()
+
+    def _place_gutter(self):
+        cr = self.contentsRect()
+        self.gutter.setGeometry(QRect(cr.left(), cr.top(), self.gutter_width(), cr.height()))
+
+    def _gutter_scroll(self, rect, dy):
+        if dy:
+            self.gutter.scroll(0, dy)
+        else:
+            self.gutter.update(0, rect.y(), self.gutter.width(), rect.height())
+        if rect.contains(self.viewport().rect()):
+            self._gutter_width_changed()
+
+    def setFont(self, f):
+        super().setFont(f)
+        self._gutter_width_changed()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._place_gutter()
+
+    def paint_gutter(self, ev):
+        p = QPainter(self.gutter)
+        p.fillRect(ev.rect(), QColor("#0d1117"))
+        p.setPen(QColor("#30363d"))
+        w = self.gutter.width()
+        p.drawLine(w - 1, ev.rect().top(), w - 1, ev.rect().bottom())
+        block = self.firstVisibleBlock()
+        n = block.blockNumber()
+        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+        bottom = top + round(self.blockBoundingRect(block).height())
+        cur = self.textCursor().blockNumber()
+        p.setFont(self.font())
+        h = self.fontMetrics().height()
+        while block.isValid() and top <= ev.rect().bottom():
+            if block.isVisible() and bottom >= ev.rect().top():
+                p.setPen(QColor("#e6edf3" if n == cur else "#6e7681"))
+                p.drawText(0, top, w - 8, h, Qt.AlignRight | Qt.AlignVCenter, str(n + 1))
+            block = block.next()
+            top = bottom
+            bottom = top + round(self.blockBoundingRect(block).height())
+            n += 1
+        p.end()
+
+    # ---- operações de linha (menu Editar > Linha)
+    def _block(self, n):
+        return self.document().findBlockByNumber(n)
+
+    def _range(self):
+        """Primeira e última linha da seleção (ou só a linha do cursor)."""
+        c = self.textCursor()
+        doc = self.document()
+        a, b = c.selectionStart(), c.selectionEnd()
+        fb, lb = doc.findBlock(a), doc.findBlock(b)
+        if b > a and lb.position() == b and lb.blockNumber() > fb.blockNumber():
+            lb = lb.previous()
+        return fb.blockNumber(), lb.blockNumber()
+
+    def _texts(self, a, b):
+        return [self._block(n).text() for n in range(a, b + 1)]
+
+    def _select(self, p1, p2):
+        c = self.textCursor()
+        c.setPosition(p1)
+        c.setPosition(p2, QTextCursor.KeepAnchor)
+        self.setTextCursor(c)
+
+    def _select_lines(self, a, b):
+        lb = self._block(b)
+        self._select(self._block(a).position(), lb.position() + lb.length() - 1)
+
+    def _replace(self, a, b, lines):
+        """Troca as linhas a..b por 'lines' (um passo só no desfazer)."""
+        lb = self._block(b)
+        c = QTextCursor(self.document())
+        c.setPosition(self._block(a).position())
+        c.setPosition(lb.position() + lb.length() - 1, QTextCursor.KeepAnchor)
+        c.insertText("\n".join(lines))
+
+    def delete_line(self):
+        a, b = self._range()
+        s = self._block(a).position()
+        lb = self._block(b)
+        e = lb.position() + lb.length()                  # inclui a quebra de linha
+        last = self.document().characterCount() - 1
+        if e > last:
+            e = last
+            if a > 0:
+                s -= 1                                   # última linha: leva a quebra anterior
+        c = self.textCursor()
+        c.setPosition(s)
+        c.setPosition(e, QTextCursor.KeepAnchor)
+        c.removeSelectedText()
+        self.setTextCursor(c)
+
+    def move_lines(self, d):
+        a, b = self._range()
+        if (d < 0 and a == 0) or (d > 0 and b >= self.blockCount() - 1):
+            return
+        c0 = self.textCursor()
+        had, col = c0.hasSelection(), c0.positionInBlock()
+        mine = self._texts(a, b)
+        if d < 0:
+            other = self._block(a - 1).text()
+            self._replace(a - 1, b, mine + [other])
+            na, nb = a - 1, b - 1
+        else:
+            other = self._block(b + 1).text()
+            self._replace(a, b + 1, [other] + mine)
+            na, nb = a + 1, b + 1
+        if had:
+            self._select_lines(na, nb)
+        else:
+            blk = self._block(na)
+            c = self.textCursor()
+            c.setPosition(blk.position() + min(col, len(blk.text())))
+            self.setTextCursor(c)
+
+    def copy_lines(self, d):
+        a, b = self._range()
+        lines = self._texts(a, b)
+        col = self.textCursor().positionInBlock()
+        c = QTextCursor(self.document())
+        if d > 0:
+            lb = self._block(b)
+            c.setPosition(lb.position() + lb.length() - 1)
+            c.insertText("\n" + "\n".join(lines))
+            na = b + 1
+        else:
+            c.setPosition(self._block(a).position())
+            c.insertText("\n".join(lines) + "\n")
+            na = a
+        blk = self._block(na)
+        c = self.textCursor()
+        c.setPosition(blk.position() + min(col, len(blk.text())))
+        self.setTextCursor(c)
+
+    def insert_line(self, below=True):
+        a, b = self._range()
+        blk = self._block(b if below else a)
+        indent = re.match(r"\s*", blk.text()).group(0)
+        c = self.textCursor()
+        if below:
+            c.setPosition(blk.position() + blk.length() - 1)
+            c.insertText("\n" + indent)
+        else:
+            pos0 = blk.position()
+            c.setPosition(pos0)
+            c.insertText(indent + "\n")
+            c.setPosition(pos0 + len(indent))
+        self.setTextCursor(c)
+
+    def select_line(self):
+        a, b = self._range()
+        lb = self._block(b)
+        self._select(self._block(a).position(),
+                     min(lb.position() + lb.length(), self.document().characterCount() - 1))
+
+    def toggle_comment(self):
+        """Devolve False se este tipo de arquivo não tem comentário (ex.: JSON)."""
+        pre, suf = self.comment or (None, "")
+        if pre is None:
+            return False
+        a, b = self._range()
+        lines = self._texts(a, b)
+        body = [l for l in lines if l.strip()]
+        if not body:
+            return True
+        p, s = pre.rstrip(), suf.strip()
+
+        def is_comment(l):
+            x = l.strip()
+            return x.startswith(p) and (not s or x.endswith(s))
+        if all(is_comment(l) for l in body):
+            out = []
+            for l in lines:
+                if not l.strip():
+                    out.append(l)
+                    continue
+                i = l.index(p)
+                rest = l[i + len(p):]
+                if rest.startswith(" "):
+                    rest = rest[1:]
+                if s and rest.rstrip().endswith(s):
+                    rest = rest.rstrip()[:-len(s)].rstrip()
+                out.append(l[:i] + rest)
+        else:
+            ind = min(len(l) - len(l.lstrip()) for l in body)
+            out = [l if not l.strip() else l[:ind] + pre + l[ind:] + suf for l in lines]
+        self._replace(a, b, out)
+        self._select_lines(a, b)
+        return True
+
+    def indent_lines(self, outdent=False):
+        a, b = self._range()
+        lines = self._texts(a, b)
+        out = []
+        for l in lines:
+            if outdent:
+                m = re.match(r"( {1,4}|\t)", l)
+                out.append(l[m.end():] if m else l)
+            else:
+                out.append("    " + l if (l.strip() or len(lines) == 1) else l)
+        self._replace(a, b, out)
+        self._select_lines(a, b)
+
+    def trim_trailing(self):
+        """Tira espaços e tabs do fim das linhas (da seleção, ou do texto todo). Devolve quantas mudaram."""
+        if self.textCursor().hasSelection():
+            a, b = self._range()
+        else:
+            a, b = 0, self.blockCount() - 1
+        lines = self._texts(a, b)
+        out = [l.rstrip(" \t") for l in lines]
+        n = sum(1 for x, y in zip(lines, out) if x != y)
+        if n:
+            pos = self.textCursor().position()
+            self._replace(a, b, out)
+            c = self.textCursor()
+            c.setPosition(min(pos, self.document().characterCount() - 1))
+            self.setTextCursor(c)
+        return n
+
+    def jump_bracket(self):
+        text = self.toPlainText()
+        pos = self.textCursor().position()
+        pairs = {"(": ")", "[": "]", "{": "}"}
+        rev = {v: k for k, v in pairs.items()}
+        i = pos if (pos < len(text) and (text[pos] in pairs or text[pos] in rev)) else pos - 1
+        if i < 0 or i >= len(text):
+            return
+        ch = text[i]
+        if ch in pairs:
+            step, target = 1, pairs[ch]
+        elif ch in rev:
+            step, target = -1, rev[ch]
+        else:
+            return
+        depth, j = 0, i
+        while 0 <= j < len(text):
+            if text[j] == ch:
+                depth += 1
+            elif text[j] == target:
+                depth -= 1
+                if depth == 0:
+                    c = self.textCursor()
+                    c.setPosition(j)
+                    self.setTextCursor(c)
+                    return
+            j += step
+
+    # ---- copiar / recortar a linha inteira quando nada está selecionado
+    def _line_to_clipboard(self):
+        a, b = self._range()
+        QApplication.clipboard().setText("\n".join(self._texts(a, b)) + "\n")
+
+    def copy(self):
+        if self.textCursor().hasSelection():
+            super().copy()
+        else:
+            self._line_to_clipboard()
+
+    def cut(self):
+        if self.textCursor().hasSelection():
+            super().cut()
+        else:
+            self._line_to_clipboard()
+            self.delete_line()
+
+    # ---- teclado: recuar com Tab, fechar pares
+    def keyPressEvent(self, e):
+        key, mods = e.key(), e.modifiers()
+        c = self.textCursor()
+        if (mods & Qt.ControlModifier) and not (mods & (Qt.ShiftModifier | Qt.AltModifier)) \
+                and key in (Qt.Key_C, Qt.Key_X) and not c.hasSelection() and not self.isReadOnly():
+            self.copy() if key == Qt.Key_C else self.cut()
+            e.accept()
+            return
+        if key == Qt.Key_Tab and mods == Qt.NoModifier and c.hasSelection():
+            a, b = self._range()
+            if a != b:
+                self.indent_lines()
+                e.accept()
+                return
+        if key == Qt.Key_Backtab and not self.isReadOnly():
+            self.indent_lines(outdent=True)
+            e.accept()
+            return
+        if self.autoclose and not (mods & ~(Qt.ShiftModifier | Qt.KeypadModifier)) \
+                and not self.isReadOnly() and self._auto(e, c):
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
+    def _auto(self, e, c):
+        doc = self.document()
+        pos = c.position()
+        nxt = doc.characterAt(pos) if pos < doc.characterCount() else ""
+        prv = doc.characterAt(pos - 1) if pos > 0 else ""
+        if e.key() == Qt.Key_Backspace:
+            if not c.hasSelection() and prv in self.PAIRS and self.PAIRS[prv] == nxt:
+                c.setPosition(pos - 1)
+                c.setPosition(pos + 1, QTextCursor.KeepAnchor)
+                c.removeSelectedText()
+                self.setTextCursor(c)
+                return True
+            return False
+        t = e.text()
+        if len(t) != 1:
+            return False
+        closers = set(self.PAIRS.values())
+        if c.hasSelection() and t in self.PAIRS:
+            sel = c.selectedText().replace("\u2029", "\n")
+            s = c.selectionStart()
+            c.insertText(t + sel + self.PAIRS[t])
+            c.setPosition(s + 1)
+            c.setPosition(s + 1 + len(sel), QTextCursor.KeepAnchor)
+            self.setTextCursor(c)
+            return True
+        if t in closers and nxt == t:
+            c.setPosition(pos + 1)                      # passa por cima do fecho que já existe
+            self.setTextCursor(c)
+            return True
+        if t in self.PAIRS:
+            if t in "\"'" and (prv.isalnum() or prv == "\\"):
+                return False                            # apóstrofo em "don't"
+            if not (nxt in ("", "\x00", "\u2029", " ", "\t") or nxt in closers):
+                return False                            # não fecha antes de uma palavra
+            c.insertText(t + self.PAIRS[t])
+            c.setPosition(pos + 1)
+            self.setTextCursor(c)
+            return True
+        return False
 
     def insertFromMimeData(self, s):
         if s.hasUrls():
@@ -622,6 +1054,9 @@ class Doc(QWidget):
         self.request_save = lambda d: False
         self.note = None          # nota adesiva ligada a esta aba
         self.tmp_dir = None
+        self.code = False         # arquivo de código/config (.cfg, .json ...): sem barra de formatação
+        self.base_text = ""       # texto do último salvar (para mostrar as mudanças)
+        self.diff_on = False
         FETCH.done.connect(self._remote_done)
 
         self.editor = ImageEdit()
@@ -652,9 +1087,22 @@ class Doc(QWidget):
 
         self.preview = Preview()
         self.preview.hide()
+        self.diffbox = QWidget()
+        dl = QVBoxLayout(self.diffbox)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(0)
+        self.diff_head = QLabel()
+        self.diff_head.setObjectName("diffhead")
+        self.diff = QTextEdit()
+        self.diff.setReadOnly(True)
+        self.diff.setLineWrapMode(QTextEdit.NoWrap)
+        dl.addWidget(self.diff_head)
+        dl.addWidget(self.diff)
+        self.diffbox.hide()
         self.split = QSplitter()
         self.split.addWidget(self.editor)
         self.split.addWidget(self.preview)
+        self.split.addWidget(self.diffbox)
 
         self.table = QTableWidget()
         self.table.setAlternatingRowColors(True)
@@ -673,7 +1121,7 @@ class Doc(QWidget):
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.setInterval(250)
-        self.timer.timeout.connect(self.render)
+        self.timer.timeout.connect(self._refresh_side)
 
         self._build_bar()
         lay = QVBoxLayout(self)
@@ -744,17 +1192,13 @@ class Doc(QWidget):
     def apply_kind(self, kind):
         self.kind = kind
         md, csvk = kind == "md", kind == "csv"
-        is_note = getattr(self, "note", None) is not None
-        rich = md or kind == "text"
+        is_note = self.note is not None
+        self.update_lang()
+        rich = (md or kind == "text") and not self.code   # arquivo de config/código: sem barra
         can_view = md or is_note          # "Visualizar" existe em .md e nas notas
         self.editor.md = md
-        if self.hl.enabled != can_view:
-            self.hl.enabled = can_view
-            self.hl.rehighlight()
         for b in self.md_btns:
             b.setVisible(rich)
-        if is_note:
-            pass
         for b in self.csv_btns:
             b.setVisible(csvk and self.table_mode)
         self.tbl_btn.setVisible(csvk)
@@ -794,6 +1238,7 @@ class Doc(QWidget):
         self._loading = True
         if on:
             self.set_preview(False)
+            self.set_diff(False)
             self.visual.setMarkdown(self.editor.toPlainText())
             self.visual_edited = False
             self.stack.setCurrentIndex(2)
@@ -831,7 +1276,7 @@ class Doc(QWidget):
         if self._loading:
             return
         self.dirty = True
-        if self.preview_on:
+        if self.preview_on or self.diff_on:
             self.timer.start()
         self.changed.emit()
 
@@ -845,13 +1290,112 @@ class Doc(QWidget):
 
     def set_preview(self, on):
         if on:
-            self.ensure_md()
+            self.set_diff(False)
         self.preview_on = on and (self.kind == "md" or self.note is not None)
         self.prev_btn.setChecked(self.preview_on)
         self.preview.setVisible(self.preview_on)
         if self.preview_on:
-            self.split.setSizes([1, 1])
+            self.split.setSizes([1, 1, 1])
             self.render()
+
+    def _refresh_side(self):
+        self.render()
+        self.render_diff()
+
+    # ---------- mudanças não salvas
+    def can_diff(self):
+        return self.note is None and not self.visual_on and not (self.kind == "csv" and self.table_mode)
+
+    def set_diff(self, on):
+        on = bool(on) and self.can_diff()
+        self.diff_on = on
+        self.diffbox.setVisible(on)
+        if on:
+            self.set_preview(False)
+            self.split.setSizes([1, 1, 1])
+            self.render_diff()
+
+    def render_diff(self):
+        if not self.diff_on:
+            return
+        a = self.base_text.split("\n")
+        b = self.editor.toPlainText().split("\n")
+        if len(a) + len(b) > 30000:
+            self.diff_head.setText("Arquivo grande demais para comparar")
+            self.diff.clear()
+            return
+        rows, add, rem = [], 0, 0
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if tag == "equal":
+                rows += [("=", x, ()) for x in a[i1:i2]]
+            elif tag == "delete":
+                rows += [("-", x, ()) for x in a[i1:i2]]
+                rem += i2 - i1
+            elif tag == "insert":
+                rows += [("+", x, ()) for x in b[j1:j2]]
+                add += j2 - j1
+            else:
+                old, new = a[i1:i2], b[j1:j2]
+                rem += len(old)
+                add += len(new)
+                if len(old) == len(new):
+                    for o, n in zip(old, new):
+                        ro, rn = char_spans(o, n)
+                        rows.append(("-", o, ro))
+                        rows.append(("+", n, rn))
+                else:
+                    rows += [("-", x, ()) for x in old] + [("+", x, ()) for x in new]
+        self.diff_head.setText("Sem mudanças desde o último salvar" if not (add or rem)
+                               else f"Mudanças não salvas     +{add}     −{rem}")
+        line_bg = {"+": QColor("#12261e"), "-": QColor("#2d1216")}
+        strong = {"+": QColor("#1f6f43"), "-": QColor("#8e1519")}
+        sign_fg = {"+": "#3fb950", "-": "#f85149", "=": "#484f58"}
+        sign = {"+": "+ ", "-": "− ", "=": "  "}
+        sb = self.diff.verticalScrollBar()
+        v = sb.value()
+        self.diff.setUpdatesEnabled(False)
+        self.diff.clear()
+        cur = self.diff.textCursor()
+        first = True
+        for kind, text, spans in rows:
+            bf = QTextBlockFormat()
+            if kind in line_bg:
+                bf.setBackground(QBrush(line_bg[kind]))
+            if first:
+                cur.setBlockFormat(bf)
+                first = False
+            else:
+                cur.insertBlock(bf)
+            pf = QTextCharFormat()
+            pf.setForeground(QColor(sign_fg[kind]))
+            cur.insertText(sign[kind], pf)
+            base = QTextCharFormat()
+            base.setForeground(QColor("#e6edf3"))
+            pos = 0
+            for s, e in sorted(spans):
+                if s > pos:
+                    cur.insertText(text[pos:s], base)
+                sf = QTextCharFormat(base)
+                sf.setBackground(strong[kind])
+                cur.insertText(text[s:e], sf)
+                pos = e
+            if pos < len(text):
+                cur.insertText(text[pos:], base)
+        self.diff.setUpdatesEnabled(True)
+        sb.setValue(v)
+
+    def update_lang(self):
+        """Cores, comentário, números de linha e fechar pares, conforme o tipo do arquivo."""
+        ext = Path(self.path).suffix.lower() if self.path else ""
+        is_note = self.note is not None
+        md = self.kind == "md" or is_note
+        name = None if (md or self.kind == "csv") else CODE_LEX.get(ext)
+        self.code = bool(name)
+        self.hl.set_mode(md, name)
+        self.editor.comment = ("<!-- ", " -->") if md else COMMENTS.get(ext, ("# ", ""))
+        special = (md or self.code) and self.kind != "csv"
+        self.editor.set_show_lines(PREFS["lines"] and special)
+        self.editor.autoclose = PREFS["autoclose"] and special
 
     def render(self):
         if not self.preview_on:
@@ -1102,6 +1646,8 @@ class Doc(QWidget):
     def set_table_mode(self, on):
         was = self.dirty
         if on:
+            self.set_diff(False)
+        if on:
             self.fill_table(self.parse_csv(self.editor.toPlainText()))
             self.stack.setCurrentIndex(1)
         else:
@@ -1214,6 +1760,7 @@ class Doc(QWidget):
         tf = QFont("Segoe UI", pt)
         self.table.setFont(tf)
         self.preview.setFont(QFont("Segoe UI", pt))
+        self.diff.setFont(QFont("Consolas", pt))
         self.table.verticalHeader().setDefaultSectionSize(int(pt * 2.4))
 
     def load(self, path):
@@ -1240,6 +1787,7 @@ class Doc(QWidget):
                 self.delim = "\t"
             self.set_table_mode(True)
         self.dirty = False
+        self.base_text = text
         self.apply_kind(kind)
         if kind == "md":
             self.set_preview(True)
@@ -1314,7 +1862,10 @@ class Doc(QWidget):
                 self.set_table_mode(True)
             if kind == "md" and not self.visual_on:
                 self.set_preview(True)
+        self.apply_kind(self.kind)
+        self.base_text = data.replace("\r\n", "\n")
         self.render()
+        self.render_diff()
         self.changed.emit()
         return True
 
@@ -1830,6 +2381,64 @@ class StickyNote(QWidget):
 NOTES_CFG = NOTES_FILE.with_name("notas_config.json")
 
 
+def cfg_get(key, default=None):
+    try:
+        return json.loads(NOTES_CFG.read_text(encoding="utf-8")).get(key, default)
+    except (OSError, ValueError, AttributeError):
+        return default
+
+
+def cfg_set(**kv):
+    try:
+        try:
+            data = json.loads(NOTES_CFG.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.update(kv)
+        NOTES_CFG.parent.mkdir(parents=True, exist_ok=True)
+        NOTES_CFG.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
+PREFS = {"lines": bool(cfg_get("lines", True)), "autoclose": bool(cfg_get("autoclose", True))}
+BG_MODES = ("never", "notes", "always")
+
+
+def bg_mode():
+    """never: sem segundo plano | notes: só com notas adesivas | always: sempre."""
+    m = cfg_get("background", "notes")
+    return m if m in BG_MODES else "notes"
+
+
+def notes_on_disk():
+    try:
+        data = json.loads(NOTES_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, list) and len(data) > 0
+
+
+def sync_autostart(mode):
+    """Liga ou desliga "abrir com o Windows" conforme o modo. Só vale no programa instalado (.exe)."""
+    if not WIN or not getattr(sys, "frozen", False):
+        return
+    try:
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+            if mode == "never":
+                try:
+                    winreg.DeleteValue(k, "RabiscoNotas")
+                except FileNotFoundError:
+                    pass
+            else:
+                winreg.SetValueEx(k, "RabiscoNotas", 0, winreg.REG_SZ, f'"{sys.executable}" --so-notas')
+    except OSError:
+        pass
+
+
 class Notes(QObject):
     """Guarda e restaura as notas adesivas."""
     listChanged = Signal()
@@ -1925,7 +2534,7 @@ class Notes(QObject):
             NOTES_FILE.parent.mkdir(parents=True, exist_ok=True)
             NOTES_FILE.write_text(json.dumps([n.to_dict() for n in self.items], ensure_ascii=False, indent=1),
                                   encoding="utf-8")
-            NOTES_CFG.write_text(json.dumps({"hidden_all": self.hidden_all}), encoding="utf-8")
+            cfg_set(hidden_all=self.hidden_all)
         except OSError:
             pass
 
@@ -2202,6 +2811,91 @@ class NotesManager(QWidget):
         self.toggle.setText("Ocultar todas" if self.notes.any_visible() else "Mostrar todas")
 
 
+class FolderPanel(QWidget):
+    """Pasta ao lado: árvore de arquivos e pastas."""
+    openFile = Signal(str)
+    closeRequested = Signal()
+    EXT = ["*.md", "*.markdown", "*.txt", "*.csv", "*.tsv", "*.cfg", "*.ini", "*.conf", "*.json",
+           "*.xml", "*.yaml", "*.yml", "*.toml", "*.log", "*.py", "*.js", "*.css", "*.html", "*.sql",
+           "*.ps1", "*.bat", "*.cmd", "*.sh"]
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("folder")
+        self.setMinimumWidth(150)
+        self.root = ""
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        head = QWidget()
+        head.setObjectName("fhead")
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(12, 6, 4, 6)
+        self.title = QLabel("Pasta")
+        self.title.setObjectName("ftitle")
+        hl.addWidget(self.title, 1)
+        x = QToolButton()
+        x.setText("✕")
+        x.setToolTip("Fechar a pasta")
+        x.clicked.connect(self.closeRequested)
+        hl.addWidget(x)
+        lay.addWidget(head)
+        self.model = QFileSystemModel(self)
+        self.model.setNameFilters(self.EXT)
+        self.model.setNameFilterDisables(False)       # esconde os arquivos de outros tipos
+        self.model.setReadOnly(True)
+        self.tree = QTreeView()
+        self.tree.setStyle(QStyleFactory.create("Fusion"))
+        pal = QPalette()
+        for role, color in ((QPalette.Base, "#0d1117"), (QPalette.Window, "#0d1117"),
+                            (QPalette.Text, "#e6edf3"), (QPalette.WindowText, "#e6edf3"),
+                            (QPalette.Highlight, "#1f3a5f"), (QPalette.HighlightedText, "#ffffff"),
+                            (QPalette.Button, "#161b22"), (QPalette.ButtonText, "#e6edf3")):
+            pal.setColor(role, QColor(color))
+        self.tree.setPalette(pal)
+        self.tree.setModel(self.model)
+        for col in (1, 2, 3):
+            self.tree.hideColumn(col)
+        self.tree.setHeaderHidden(True)
+        self.tree.setIndentation(14)
+        self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tree.activated.connect(self._activated)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._menu)
+        lay.addWidget(self.tree, 1)
+
+    def set_root(self, path):
+        self.root = str(path)
+        self.tree.setRootIndex(self.model.setRootPath(self.root))
+        self.title.setText(Path(self.root).name or self.root)
+        self.title.setToolTip(self.root)
+
+    def _activated(self, idx):
+        if not self.model.isDir(idx):                  # pasta: o clique duplo já abre e fecha sozinho
+            self.openFile.emit(self.model.filePath(idx))
+
+    def _menu(self, pos):
+        idx = self.tree.indexAt(pos)
+        path = self.model.filePath(idx) if idx.isValid() else self.root
+        m = QMenu(self)
+        if idx.isValid() and not self.model.isDir(idx):
+            m.addAction("Abrir").triggered.connect(lambda: self.openFile.emit(path))
+        m.addAction("Mostrar no Explorador").triggered.connect(lambda: self.reveal(path))
+        m.addSeparator()
+        m.addAction("Atualizar").triggered.connect(lambda: self.set_root(self.root))
+        m.addAction("Fechar a pasta").triggered.connect(self.closeRequested.emit)
+        m.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def reveal(self, path):
+        try:
+            if Path(path).is_dir():
+                os.startfile(path)
+            else:
+                subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+        except OSError:
+            pass
+
+
 class Main(QMainWindow):
     def __init__(self, files):
         super().__init__()
@@ -2229,7 +2923,18 @@ class Main(QMainWindow):
         tl.addWidget(self.titlebar)
         tl.addWidget(self.mbar)
         self.setMenuWidget(top)
-        self.setCentralWidget(self.tabs.stack)
+        self.folder = FolderPanel()
+        self.folder.hide()
+        self.folder.openFile.connect(lambda f: self.open_path(f))
+        self.folder.closeRequested.connect(lambda: self.show_folder(False))
+        self.hsplit = QSplitter()
+        self.hsplit.addWidget(self.folder)
+        self.hsplit.addWidget(self.tabs.stack)
+        self.hsplit.setStretchFactor(1, 1)
+        self.hsplit.setCollapsible(1, False)
+        self.hsplit.splitterMoved.connect(
+            lambda *_: self.folder.isVisible() and cfg_set(folder_w=self.hsplit.sizes()[0]))
+        self.setCentralWidget(self.hsplit)
 
         sb = self.statusBar()
         self.l_pos, self.l_cnt, self.l_kind = QLabel(), QLabel(), QLabel()
@@ -2244,12 +2949,14 @@ class Main(QMainWindow):
         self.notes = Notes()
         self.notes.editRequested.connect(self.note_to_tab)
         self.manager = None
+        self.notes.listChanged.connect(self._check_idle)
         self._tray()
         self._menus()
         for f in files:
             self.open_path(f)
         if not self.tabs.count():
             self.new_doc("text")
+        self.restore_folder()
 
     # ---------- janela sem moldura: redimensionar pelas bordas
     def edges_at(self, pos):
@@ -2294,9 +3001,7 @@ class Main(QMainWindow):
 
     # ---------- notas adesivas e ícone na bandeja
     def _tray(self):
-        self.tray = None
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            return
+        # ao ligar o PC a bandeja pode ainda não existir: cria o ícone e tenta mostrar até ela aparecer
         self.tray = QSystemTrayIcon(make_icon(), self)
         self.tray.setToolTip(APP)
         menu = QMenu()
@@ -2310,7 +3015,122 @@ class Main(QMainWindow):
         self.act(menu, "Sair", self.quit_all)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda r: self.restore() if r == QSystemTrayIcon.Trigger else None)
-        self.tray.show()
+        self.tray_tries = 0
+        self.tray_timer = QTimer(self)
+        self.tray_timer.setInterval(2000)
+        self.tray_timer.timeout.connect(self._show_tray)
+        self._show_tray()
+
+    def _show_tray(self):
+        if bg_mode() == "never":                  # modo "nunca": sem ícone perto do relógio
+            self.tray.hide()
+            self.tray_timer.stop()
+            return
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+            if self.tray.isVisible():
+                self.tray_timer.stop()
+                return
+        self.tray_tries += 1
+        if self.tray_tries > 150:          # desiste depois de ~5 minutos
+            self.tray_timer.stop()
+        elif not self.tray_timer.isActive():
+            self.tray_timer.start()
+
+    # ---------- segundo plano (ícone perto do relógio)
+    def stay_in_background(self):
+        m = bg_mode()
+        return m == "always" or (m == "notes" and bool(self.notes.items))
+
+    def _check_idle(self):
+        """Em segundo plano sem motivo (modo "só com notas" e a última nota sumiu): encerra."""
+        if self.quitting or self.isVisible() or self.stay_in_background():
+            return
+        if self.manager is not None and self.manager.isVisible():
+            return
+        self.quit_all()
+
+    def set_bg_mode(self, mode):
+        cfg_set(background=mode)
+        sync_autostart(mode)
+        for k, a in self.bg_acts.items():
+            a.setChecked(k == mode)
+        self.tray_tries = 0
+        self._show_tray()
+        self.statusBar().showMessage({
+            "never": "Sem segundo plano: ao fechar o Rabisco, as notas e o ícone saem",
+            "notes": "Segundo plano só enquanto houver notas adesivas",
+            "always": "Sempre em segundo plano: só fecha em Sair (botão direito no ícone)"}[mode], 6000)
+        self._check_idle()
+
+    # ---------- pasta ao lado
+    def restore_folder(self):
+        p = cfg_get("folder")
+        if p and Path(p).is_dir():
+            self.folder.set_root(p)
+            if cfg_get("folder_on", False):
+                self.show_folder(True)
+
+    def show_folder(self, on):
+        self.folder.setVisible(on)
+        if on:
+            self.hsplit.setSizes([int(cfg_get("folder_w", 240)), max(400, self.width() - 240)])
+        cfg_set(folder_on=bool(on))
+
+    def open_folder(self):
+        p = QFileDialog.getExistingDirectory(self, "Abrir pasta", self.folder.root or "")
+        if p:
+            self.folder.set_root(p)
+            cfg_set(folder=p)
+            self.show_folder(True)
+
+    def toggle_folder(self):
+        if self.folder.isVisible():
+            self.show_folder(False)
+        elif self.folder.root:
+            self.show_folder(True)
+        else:
+            self.open_folder()
+
+    # ---------- linhas, números, mudanças
+    def line_op(self, name, *args):
+        d = self.cur()
+        if d is None or d.stack.currentIndex() != 0 or d.visual_on:
+            return
+        ed = d.editor
+        res = getattr(ed, name)(*args)
+        if name == "toggle_comment" and res is False:
+            self.statusBar().showMessage("Este tipo de arquivo não tem comentário", 3000)
+        ed.setFocus()
+
+    def trim_spaces(self):
+        d = self.cur()
+        if d is None or d.stack.currentIndex() != 0 or d.visual_on:
+            return
+        n = d.editor.trim_trailing()
+        self.statusBar().showMessage(f"Espaços tirados em {n} linha{'s' if n != 1 else ''}" if n
+                                     else "Nenhuma linha com espaço sobrando", 3000)
+
+    def toggle_lines(self):
+        PREFS["lines"] = self.lines_act.isChecked()
+        cfg_set(lines=PREFS["lines"])
+        for i in range(self.tabs.count()):
+            self.tabs.widget(i).update_lang()
+
+    def toggle_autoclose(self):
+        PREFS["autoclose"] = self.autoclose_act.isChecked()
+        cfg_set(autoclose=PREFS["autoclose"])
+        for i in range(self.tabs.count()):
+            self.tabs.widget(i).update_lang()
+
+    def toggle_diff(self):
+        d = self.cur()
+        if d is None:
+            return
+        if not d.can_diff():
+            self.statusBar().showMessage("Mudanças não salvas: só em texto (não em nota, modo visual ou tabela)", 4000)
+            return
+        d.set_diff(not d.diff_on)
 
     def text_to_note(self):
         d = self.cur()
@@ -2415,11 +3235,28 @@ class Main(QMainWindow):
         self.act(m, "Novo Markdown", lambda: self.new_doc("md"), "Ctrl+Shift+N")
         self.act(m, "Nova tabela CSV", lambda: self.new_doc("csv"), "Ctrl+Alt+N")
         self.act(m, "Abrir...", self.open_dialog, "Ctrl+O")
+        self.act(m, "Abrir pasta...", self.open_folder, "Ctrl+Shift+O")
         m.addSeparator()
         self.act(m, "Salvar", lambda: self.save_doc(self.cur()), "Ctrl+S")
         self.act(m, "Salvar como...", lambda: self.save_as(self.cur()), "Ctrl+Shift+S")
         m.addSeparator()
         self.act(m, "Fechar aba", lambda: self.close_tab(self.tabs.currentIndex()), "Ctrl+W")
+        m.addSeparator()
+        sub = m.addMenu("Segundo plano e Windows")
+        grp = QActionGroup(self)
+        grp.setExclusive(True)
+        self.bg_acts = {}
+        for key, label in (("never", "Nunca (não abre com o Windows nem fica perto do relógio)"),
+                           ("notes", "Só quando houver notas adesivas"),
+                           ("always", "Sempre em segundo plano (só fecha em Sair)")):
+            a = QAction(label, self)
+            a.setCheckable(True)
+            a.setChecked(bg_mode() == key)
+            grp.addAction(a)
+            sub.addAction(a)
+            a.triggered.connect(lambda _=False, k=key: self.set_bg_mode(k))
+            self.bg_acts[key] = a
+        m.addSeparator()
         self.act(m, "Sair", self.quit_all)
 
         m = mb.addMenu("Notas adesivas")
@@ -2442,6 +3279,26 @@ class Main(QMainWindow):
         self.act(m, "Inserir data e hora", self.insert_date, "F5")
         self.act(m, "Transformar em nota adesiva", self.text_to_note, "Ctrl+Alt+T")
         self.act(m, "Inserir imagem...", lambda: self.cur().pick_image(), "Ctrl+Shift+I")
+        m.addSeparator()
+        sub = m.addMenu("Linha")
+        for label, name, args, key in (
+                ("Apagar linha", "delete_line", (), "Ctrl+Shift+K"),
+                ("Mover linha para cima", "move_lines", (-1,), "Alt+Up"),
+                ("Mover linha para baixo", "move_lines", (1,), "Alt+Down"),
+                ("Duplicar linha para cima", "copy_lines", (-1,), "Shift+Alt+Up"),
+                ("Duplicar linha para baixo", "copy_lines", (1,), "Shift+Alt+Down"),
+                ("Inserir linha abaixo", "insert_line", (True,), "Ctrl+Return"),
+                ("Inserir linha acima", "insert_line", (False,), "Ctrl+Shift+Return"),
+                ("Selecionar linha", "select_line", (), "Ctrl+L"),
+                ("Comentar ou descomentar", "toggle_comment", (), "Ctrl+/"),
+                ("Aumentar recuo", "indent_lines", (False,), "Ctrl+]"),
+                ("Diminuir recuo", "indent_lines", (True,), "Ctrl+["),
+                ("Ir para o parêntese par", "jump_bracket", (), "Ctrl+Shift+\\")):
+            self.act(sub, label, lambda n=name, a=args: self.line_op(n, *a), key)
+        self.act(m, "Tirar espaços sobrando no fim das linhas", self.trim_spaces)
+        self.autoclose_act = self.act(m, "Fechar parênteses e aspas sozinho", self.toggle_autoclose)
+        self.autoclose_act.setCheckable(True)
+        self.autoclose_act.setChecked(PREFS["autoclose"])
 
         m = mb.addMenu("Exibir")
         self.act(m, "Visualizar Markdown", self.toggle_preview, "Ctrl+Shift+P")
@@ -2453,6 +3310,11 @@ class Main(QMainWindow):
         self.remote_act = self.act(m, "Imagens da internet", self.toggle_remote)
         self.remote_act.setCheckable(True)
         self.remote_act.setChecked(True)
+        self.lines_act = self.act(m, "Números de linha", self.toggle_lines)
+        self.lines_act.setCheckable(True)
+        self.lines_act.setChecked(PREFS["lines"])
+        self.act(m, "Mudanças não salvas", self.toggle_diff, "Ctrl+Alt+D")
+        self.act(m, "Pasta ao lado", self.toggle_folder, "Ctrl+Alt+B")
         m.addSeparator()
         self.act(m, "Aumentar zoom", lambda: self.zoom_by(1), "Ctrl++")
         self.act(m, "Aumentar zoom ", lambda: self.zoom_by(1), "Ctrl+=")
@@ -2491,7 +3353,8 @@ class Main(QMainWindow):
     def open_dialog(self):
         fs, _ = QFileDialog.getOpenFileNames(
             self, "Abrir", "",
-            "Suportados (*.txt *.md *.markdown *.csv *.tsv *.log *.json *.ini);;Todos (*.*)")
+            "Suportados (*.txt *.md *.markdown *.csv *.tsv *.cfg *.ini *.conf *.json *.xml *.yaml *.yml *.toml *.log "
+            "*.py *.js *.css *.html *.sql *.ps1 *.bat *.sh);;Todos (*.*)")
         for f in fs:
             self.open_path(f)
 
@@ -2540,11 +3403,14 @@ class Main(QMainWindow):
                 e.ignore()
                 return
         self.notes.save()
-        if self.quitting or not self.notes.items or self.tray is None:
+        if self.quitting or not self.stay_in_background():
             e.accept()
             QApplication.quit()
             return
-        # há notas na área de trabalho: o Rabisco fica na bandeja
+        if not self.tray.isVisible():          # o ícone ainda não apareceu: continua tentando
+            self.tray_tries = 0
+            self._show_tray()
+        # modo de segundo plano pede para ficar: o Rabisco fica perto do relógio
         while self.tabs.count():
             w = self.tabs.widget(0)
             self.tabs.removeTab(0)
@@ -2569,7 +3435,7 @@ class Main(QMainWindow):
         return d.save(d.path) if d.path else self.save_as(d)
 
     def save_as(self, d):
-        flt = "Texto (*.txt);;Markdown (*.md);;CSV (*.csv);;Todos (*.*)"
+        flt = "Texto (*.txt);;Markdown (*.md);;CSV (*.csv);;Configuração (*.cfg *.ini);;Todos (*.*)"
         sel = {"md": "Markdown (*.md)", "csv": "CSV (*.csv)"}.get(d.kind, "Texto (*.txt)")
         if d.kind == "text" and d.visual_on:
             sel = "Markdown (*.md)"     # texto com formatação só se guarda em .md
@@ -2700,8 +3566,12 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     sock = QLocalSocket()
-    sock.connectToServer(SINGLE)
-    if sock.waitForConnected(400):
+    for _ in range(3):                       # o Rabisco aberto pode estar ocupado: tenta de novo
+        sock.connectToServer(SINGLE)
+        if sock.waitForConnected(1200):
+            break
+        sock.abort()
+    if sock.state() == QLocalSocket.ConnectedState:
         sock.write(json.dumps({"files": sys.argv[1:], "only_notes": only_notes}).encode("utf-8"))
         sock.flush()
         sock.waitForBytesWritten(800)
@@ -2710,6 +3580,9 @@ def main():
     app.setApplicationName(APP)
     app.setStyleSheet(QSS)
     app.setWindowIcon(make_icon())
+    mode = bg_mode()
+    if only_notes and (mode == "never" or (mode == "notes" and not notes_on_disk())):
+        return              # nada para mostrar ao ligar o PC: nem abre
     w = Main(sys.argv[1:])
     QLocalServer.removeServer(SINGLE)
     server = QLocalServer()
@@ -2731,8 +3604,8 @@ def main():
             w.restore()
     server.newConnection.connect(incoming)
     w._server = server
-    if only_notes and w.notes.items and w.tray is not None:
-        w.hide()
+    if only_notes:
+        w.hide()          # ao ligar o PC: só as notas e o ícone perto do relógio
     else:
         w.show()
     sys.exit(app.exec())
